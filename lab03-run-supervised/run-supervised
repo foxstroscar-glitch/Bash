@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# Мини-супервизор процессов для Bash 5.1+.
+set -Eeuo pipefail
+
+VERSION="1.0.0"
+TIMEOUT=""
+RETRIES=0
+LOG_DIR=""
+TERM_GRACE="2s"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  run-supervised --timeout DURATION [--retries N] --log-dir DIR [--term-grace DURATION] -- COMMAND [ARG...]
+
+Options:
+  --timeout DURATION   Тайм-аут одной попытки: 30s, 2m, 1h или число секунд
+  --retries N          Число повторов после неудачи (по умолчанию 0)
+  --log-dir DIR        Каталог stdout/stderr и metadata.tsv
+  --term-grace DURATION Время ожидания после TERM перед KILL (по умолчанию 2s)
+  --help               Показать справку
+  --version            Показать версию
+
+Коды завершения:
+  0   команда успешно выполнена
+  1   все попытки завершились неудачно
+  2   ошибка параметров/супервизора
+  128+N супервизор получил сигнал N
+EOF
+}
+
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
+
+parse_duration() {
+    local value=$1 number suffix
+    if [[ $value =~ ^([0-9]+)(s|m|h)?$ ]]; then
+        number=${BASH_REMATCH[1]}
+        suffix=${BASH_REMATCH[2]:-s}
+        (( number > 0 )) || return 1
+        case $suffix in
+            s) REPLY=$number ;;
+            m) REPLY=$((number * 60)) ;;
+            h) REPLY=$((number * 3600)) ;;
+        esac
+        return 0
+    fi
+    return 1
+}
+
+while (($#)); do
+    case $1 in
+        --timeout)
+            (($# >= 2)) || die "--timeout требует значение"
+            parse_duration "$2" || die "некорректный тайм-аут: $2"
+            TIMEOUT=$REPLY; shift 2 ;;
+        --retries)
+            (($# >= 2)) || die "--retries требует значение"
+            [[ $2 =~ ^[0-9]+$ ]] || die "--retries должен быть неотрицательным целым числом"
+            RETRIES=$2; shift 2 ;;
+        --log-dir)
+            (($# >= 2)) || die "--log-dir требует каталог"
+            LOG_DIR=$2; shift 2 ;;
+        --term-grace)
+            (($# >= 2)) || die "--term-grace требует значение"
+            parse_duration "$2" || die "некорректный интервал TERM: $2"
+            TERM_GRACE=$REPLY; shift 2 ;;
+        --help) usage; exit 0 ;;
+        --version) printf 'run-supervised %s\n' "$VERSION"; exit 0 ;;
+        --) shift; break ;;
+        *) die "неизвестный параметр: $1" ;;
+    esac
+done
+
+[[ -n $TIMEOUT ]] || die "укажите --timeout"
+[[ -n $LOG_DIR ]] || die "укажите --log-dir"
+(($# > 0)) || die "после -- должна быть указана команда"
+command -v setsid >/dev/null 2>&1 || die "не найдена утилита setsid"
+command -v sleep >/dev/null 2>&1 || die "не найдена утилита sleep"
+
+mkdir -p -- "$LOG_DIR" || die "не удалось создать каталог: $LOG_DIR"
+LOG_DIR=$(cd -- "$LOG_DIR" && pwd -P)
+META="$LOG_DIR/metadata.tsv"
+if [[ ! -e $META ]]; then
+    printf 'attempt\tpid\tpgid\tstarted_at\tended_at\tduration_seconds\tstatus\texit_code\tcommand\n' >"$META"
+fi
+
+command_text=""
+printf -v command_text '%q ' "$@"
+command_text=${command_text% }
+
+termination_signal=""
+child_pid=""
+timer_pid=""
+
+on_signal() {
+    termination_signal=$1
+}
+trap 'on_signal TERM' TERM
+trap 'on_signal INT' INT
+trap 'on_signal HUP' HUP
+
+stop_group() {
+    local pgid=$1
+    kill -TERM -- "-$pgid" 2>/dev/null || true
+    sleep "$TERM_GRACE" 2>/dev/null || true
+    kill -KILL -- "-$pgid" 2>/dev/null || true
+}
+
+append_metadata() {
+    local attempt=$1 pid=$2 started=$3 ended=$4 elapsed=$5 status=$6 code=$7
+    # %q экранирует табуляции/переводы строк и сохраняет команду в одной записи.
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%q\n' \
+        "$attempt" "$pid" "$pid" "$started" "$ended" "$elapsed" "$status" "$code" "$command_text" >>"$META"
+}
+
+final_code=1
+for ((attempt=1; attempt<=RETRIES+1; attempt++)); do
+    [[ -z $termination_signal ]] || break
+
+    stdout_file=$(printf '%s/attempt-%03d.stdout.log' "$LOG_DIR" "$attempt")
+    stderr_file=$(printf '%s/attempt-%03d.stderr.log' "$LOG_DIR" "$attempt")
+    started_epoch=$(date +%s)
+    started_at=$(date --iso-8601=seconds)
+
+    # setsid создаёт отдельную сессию; без --fork PID фонового процесса становится PGID.
+    setsid --wait "$@" >"$stdout_file" 2>"$stderr_file" &
+    child_pid=$!
+    pgid=$child_pid
+
+    sleep "$TIMEOUT" &
+    timer_pid=$!
+
+    completed=""
+    wait -n -p completed "$child_pid" "$timer_pid" || wait_status=$?
+    wait_status=${wait_status:-0}
+
+    status=""
+    exit_code=0
+
+    if [[ -n $termination_signal ]]; then
+        stop_group "$pgid"
+        wait "$child_pid" 2>/dev/null || true
+        status="supervisor_signal"
+        case $termination_signal in TERM) exit_code=143;; INT) exit_code=130;; HUP) exit_code=129;; esac
+        final_code=$exit_code
+    elif [[ $completed == "$timer_pid" ]]; then
+        # Проверяем гонку: если команда уже завершилась, её статус имеет приоритет над таймером.
+        if ! kill -0 "$child_pid" 2>/dev/null; then
+            if wait "$child_pid"; then exit_code=0; else exit_code=$?; fi
+            if (( exit_code == 0 )); then status="success"; else status="error"; fi
+        else
+            stop_group "$pgid"
+            if wait "$child_pid" 2>/dev/null; then exit_code=0; else exit_code=$?; fi
+            status="timeout"
+            exit_code=124
+        fi
+        final_code=$exit_code
+    else
+        kill "$timer_pid" 2>/dev/null || true
+        wait "$timer_pid" 2>/dev/null || true
+        # wait -n уже получил статус завершившейся команды.
+        exit_code=$wait_status
+        if (( exit_code == 0 )); then
+            status="success"
+        elif (( exit_code >= 128 )); then
+            status="signal"
+        else
+            status="error"
+        fi
+        final_code=$exit_code
+    fi
+
+    # Останавливаем оставшийся таймер, если он ещё работает.
+    if [[ -n $timer_pid ]]; then
+        kill "$timer_pid" 2>/dev/null || true
+        wait "$timer_pid" 2>/dev/null || true
+    fi
+
+    ended_epoch=$(date +%s)
+    ended_at=$(date --iso-8601=seconds)
+    elapsed=$((ended_epoch - started_epoch))
+    append_metadata "$attempt" "$child_pid" "$started_at" "$ended_at" "$elapsed" "$status" "$exit_code"
+
+    child_pid=""
+    timer_pid=""
+
+    if [[ $status == "success" ]]; then
+        exit 0
+    fi
+    if [[ $status == "supervisor_signal" ]]; then
+        exit "$final_code"
+    fi
+
+    if (( attempt <= RETRIES )); then
+        delay=$((2 ** (attempt - 1)))
+        printf 'WARN: attempt %d failed (%s); retry in %ds\n' "$attempt" "$status" "$delay" >&2
+        sleep "$delay" &
+        delay_pid=$!
+        wait "$delay_pid" || true
+        [[ -z $termination_signal ]] || break
+    fi
+done
+
+if [[ -n $termination_signal ]]; then
+    case $termination_signal in TERM) exit 143;; INT) exit 130;; HUP) exit 129;; esac
+fi
+exit 1

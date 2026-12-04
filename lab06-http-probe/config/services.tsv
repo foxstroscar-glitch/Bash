@@ -1,0 +1,3 @@
+# name<TAB>url<TAB>body_regex<TAB>required_headers
+example	https://example.com	Example Domain	content-type
+httpbin	https://httpbin.org/status/200	-	-

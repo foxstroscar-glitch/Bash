@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+VERSION=1.0.0
+jobs_file='' log_dir=''
+parallel=2 retries=0 policy=fail-fast backend=wait
+
+usage() {
+cat <<'EOF'
+Usage: parallel-run --jobs FILE --log-dir DIR [--parallel N] [--retries N]
+                    [--fail-fast|--keep-going] [--backend wait|xargs]
+TSV: ID<TAB>OPERATION<TAB>ARGUMENT
+Allowed operations: sleep SECONDS | write TEXT | sha256 FILE | count-lines FILE
+EOF
+}
+die(){ echo "ERROR: $*" >&2; exit 2; }
+uint(){ [[ $1 =~ ^[0-9]+$ ]]; }
+
+# Internal worker: only fixed, validated operations are accepted.
+if [[ ${1-} == --_worker ]]; then
+  shift
+  id=$1 op=$2 arg=$3 retries=$4 status=$5 out=$6 err=$7
+  n=0 start=$SECONDS
+  while :; do
+    n=$((n+1)); rc=0
+    case $op in
+      sleep) sleep "$arg" 2>"$err" || rc=$? ;;
+      write) printf '%s\n' "$arg" >"$out" 2>"$err" || rc=$? ;;
+      sha256)
+        if [[ -r $arg && -f $arg ]]; then sha256sum -- "$arg" >"$out" 2>"$err" || rc=$?
+        else echo "file is not readable: $arg" >"$err"; rc=2; fi ;;
+      count-lines)
+        if [[ -r $arg && -f $arg ]]; then wc -l <"$arg" >"$out" 2>"$err" || rc=$?
+        else echo "file is not readable: $arg" >"$err"; rc=2; fi ;;
+      *) echo "unsupported operation" >"$err"; rc=2 ;;
+    esac
+    (( rc == 0 || n > retries )) && break
+    delay=$((1 << (n-1))); (( delay > 8 )) && delay=8
+    sleep "$delay"
+  done
+  printf '%s\t%s\t%s\t%s\n' "$id" "$rc" "$((SECONDS-start))" "$n" >"$status"
+  exit "$rc"
+fi
+
+while (($#)); do
+ case $1 in
+  --jobs) (($#>1)) || die "--jobs requires a value"; jobs_file=$2; shift 2;;
+  --log-dir) (($#>1)) || die "--log-dir requires a value"; log_dir=$2; shift 2;;
+  --parallel) (($#>1)) || die "--parallel requires a value"; parallel=$2; shift 2;;
+  --retries) (($#>1)) || die "--retries requires a value"; retries=$2; shift 2;;
+  --fail-fast) policy=fail-fast; shift;;
+  --keep-going) policy=keep-going; shift;;
+  --backend) (($#>1)) || die "--backend requires a value"; backend=$2; shift 2;;
+  --help) usage; exit 0;;
+  --version) echo "parallel-run $VERSION"; exit 0;;
+  *) die "unknown option: $1";;
+ esac
+done
+[[ -n $jobs_file && -r $jobs_file && -f $jobs_file ]] || die "jobs file missing/unreadable"
+[[ -n $log_dir ]] || die "--log-dir is required"
+if ! uint "$parallel"; then
+    die "--parallel must be an integer from 1 to 128"
+fi
+if (( parallel < 1 || parallel > 128 )); then
+    die "--parallel must be an integer from 1 to 128"
+fi
+if ! uint "$retries"; then
+    die "--retries must be an integer from 0 to 10"
+fi
+if (( retries > 10 )); then
+    die "--retries must be an integer from 0 to 10"
+fi
+[[ $backend == wait || $backend == xargs ]] || die "backend must be wait or xargs"
+command -v flock >/dev/null || die "flock not found"
+command -v xargs >/dev/null || die "xargs not found"
+jobs_file="$(cd "$(dirname "$jobs_file")" && pwd -P)/$(basename "$jobs_file")"
+mkdir -p "$log_dir"; log_dir=$(cd "$log_dir" && pwd -P)
+exec 9>"$log_dir/.lock"; flock -n 9 || die "log directory is locked"
+[[ -z $(find "$log_dir" -mindepth 1 ! -name .lock -print -quit) ]] || die "log directory must be empty"
+
+declare -a ids=() ops=() args=() active_pids=()
+declare -A seen=() pid_index=()
+line_no=0
+while IFS=$'\t' read -r id op arg extra || [[ -n ${id:-}${op:-}${arg:-}${extra:-} ]]; do
+ line_no=$((line_no+1))
+ [[ -z ${id:-} || $id == \#* ]] && continue
+ [[ -z ${extra:-} ]] || die "line $line_no: too many fields"
+ [[ $id =~ ^[A-Za-z0-9_.-]+$ ]] || die "line $line_no: invalid ID"
+ [[ -z ${seen[$id]+x} ]] || die "line $line_no: duplicate ID $id"
+ seen[$id]=1
+ case ${op:-} in
+  sleep) [[ ${arg:-} =~ ^[0-9]+([.][0-9]+)?$ ]] || die "line $line_no: sleep needs seconds"
+         awk -v n="$arg" 'BEGIN{exit !(n>=0.05 && n<=3600)}' || die "sleep range is 0.05..3600";;
+  write) [[ ${arg+x} ]] || die "line $line_no: write needs text";;
+  sha256|count-lines) [[ -n ${arg:-} ]] || die "line $line_no: operation needs file";;
+  *) die "line $line_no: operation not allowed";;
+ esac
+ ids+=("$id"); ops+=("$op"); args+=("${arg:-}")
+done <"$jobs_file"
+((${#ids[@]})) || die "no jobs found"
+mkdir -p "$log_dir/status"
+
+interrupted=0 failed=0
+# These functions are invoked indirectly by Bash traps.
+# shellcheck disable=SC2329
+cleanup(){
+ for p in "${active_pids[@]:-}"; do kill -TERM "$p" 2>/dev/null || true; done
+ for p in "${active_pids[@]:-}"; do wait "$p" 2>/dev/null || true; done
+}
+# shellcheck disable=SC2329
+on_signal(){ interrupted=1; }
+trap on_signal INT TERM
+trap cleanup EXIT
+
+launch(){
+ local i=$1 id=${ids[$1]}
+ "$0" --_worker "$id" "${ops[$1]}" "${args[$1]}" "$retries" \
+  "$log_dir/status/$id.tsv" "$log_dir/$id.stdout.log" "$log_dir/$id.stderr.log" &
+ local p=$!
+ pid_index[$p]=$i; active_pids+=("$p")
+}
+
+if [[ $backend == wait ]]; then
+ next=0 active=0 stop=0
+ while ((next<${#ids[@]} || active>0)); do
+  ((interrupted==0)) || break
+  while ((next<${#ids[@]} && active<parallel && stop==0)); do
+   launch "$next"; next=$((next+1)); active=$((active+1))
+  done
+  ((active>0)) || break
+  done_pid=; wait_rc=0
+  if wait -n -p done_pid "${!pid_index[@]}"; then wait_rc=0; else wait_rc=$?; fi
+  if [[ -n $done_pid && -n ${pid_index[$done_pid]+x} ]]; then
+   unset 'pid_index[$done_pid]'; active=$((active-1))
+   new=(); for p in "${active_pids[@]}"; do [[ $p == "$done_pid" ]] || new+=("$p"); done
+   active_pids=("${new[@]}")
+   if ((wait_rc!=0)); then failed=$((failed+1)); [[ $policy == fail-fast ]] && stop=1; fi
+  fi
+ done
+else
+ [[ $policy == keep-going ]] || die "xargs backend requires --keep-going (xargs -P has no reliable fail-fast)"
+ fifo="$log_dir/.xargs-input"
+ : >"$fifo"
+ for i in "${!ids[@]}"; do
+  printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0' "${ids[$i]}" "${ops[$i]}" "${args[$i]}" "$retries" \
+   "$log_dir/status/${ids[$i]}.tsv" "$log_dir/${ids[$i]}.stdout.log" "$log_dir/${ids[$i]}.stderr.log" >>"$fifo"
+ done
+ xargs -0 -n 7 -P "$parallel" "$0" --_worker <"$fifo" || failed=$?
+ rm -f "$fifo"
+fi
+
+tmp=$(mktemp "$log_dir/.report.XXXXXX")
+printf 'id\toperation\texit_code\tduration_seconds\tattempts\tstatus\n' >"$tmp"
+overall=0
+for i in "${!ids[@]}"; do
+ id=${ids[$i]}
+ if [[ -f $log_dir/status/$id.tsv ]]; then
+  IFS=$'\t' read -r _ rc duration attempts <"$log_dir/status/$id.tsv"
+ else rc=125; duration=0; attempts=0; fi
+ status=success
+ if ((rc!=0)); then status=failed; overall=1; fi
+ if ((interrupted)); then status=interrupted; overall=130; fi
+ printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "${ops[$i]}" "$rc" "$duration" "$attempts" "$status" >>"$tmp"
+done
+mv "$tmp" "$log_dir/report.tsv"
+echo "Report: $log_dir/report.tsv"
+echo "Jobs: ${#ids[@]}; backend: $backend"
+((interrupted==0)) || exit 130
+((overall==0 && failed==0)) || exit 1
+exit 0

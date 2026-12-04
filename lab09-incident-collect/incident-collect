@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+IFS=$'\n\t'
+VERSION=1.0.0
+SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+
+usage() {
+  cat <<'HELP'
+Usage: incident-collect --output DIR --window 5m --service URL --log FILE \\
+       --max-parallel 4 --redact-config FILE [--timeout 60s] [--dry-run]
+
+Read-only incident diagnostics. Exit codes: 0 complete, 3 partial, 1 fatal,
+2 invalid arguments, 124 overall timeout, 130 interrupted.
+HELP
+}
+log() { printf '[%s] %s\n' "$1" "$2" >&2; }
+fail() { log ERROR "$*"; exit 1; }
+
+# Parse duration into integer seconds (s, m, h).
+parse_duration() {
+  local value=$1 number unit
+  [[ $value =~ ^([1-9][0-9]*)(s|m|h)$ ]] || return 1
+  number=${BASH_REMATCH[1]}; unit=${BASH_REMATCH[2]}
+  case $unit in s) REPLY=$number;; m) REPLY=$((number*60));; h) REPLY=$((number*3600));; esac
+  (( REPLY <= 86400 ))
+}
+
+# redact config is a plain text file with one regex per line; comments/blank lines ignored.
+load_redaction_rules() {
+  local cfg=$1 line
+  REDACT_RULES=()
+  [[ -f $cfg && -r $cfg ]] || fail "redaction config is not a readable file: $cfg"
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ -z $line || $line == \#* ]] && continue
+    [[ ${#line} -le 256 ]] || fail 'redaction rule is too long'
+    # Validate regex before accepting it.
+    printf '' | sed -E "s|${line}|[REDACTED]|g" >/dev/null 2>&1 || fail "invalid redaction regex: $line"
+    REDACT_RULES+=("$line")
+  done < "$cfg"
+}
+redact_stream() {
+  local rule work next
+  work=$(mktemp)
+  next=$(mktemp)
+  sed -E \
+    -e 's/((password|passwd|token|secret|api[_-]?key|authorization)[[:space:]]*[:=][[:space:]]*)[^[:space:],;]+/\1[REDACTED]/Ig' \
+    -e 's/(Bearer[[:space:]]+)[A-Za-z0-9._~+\/-]+/\1[REDACTED]/Ig' \
+    -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/[REDACTED_EMAIL]/g' > "$work"
+  for rule in "${REDACT_RULES[@]}"; do
+    sed -E "s|${rule}|[REDACTED]|g" "$work" > "$next" || { rm -f "$work" "$next"; return 1; }
+    mv -- "$next" "$work"
+  done
+  cat -- "$work"
+  rm -f -- "$work" "$next"
+}
+
+# Inner mode is launched under GNU timeout for a hard overall deadline.
+if [[ ${1-} == --_worker ]]; then
+  shift
+  OUT=$1; WINDOW=$2; SERVICE=$3; LOGFILE=$4; PARALLEL=$5; CONFIG=$6; DRY=$7
+  load_redaction_rules "$CONFIG"
+  mkdir -p -- "$OUT/raw" "$OUT/sections"
+  STATUS=0
+  ERRORS="$OUT/errors.txt"
+  : > "$ERRORS"
+  collect_one() {
+    local name=$1; shift
+    local target="$OUT/raw/$name.txt" tmp="$OUT/raw/.$name.tmp"
+    if timeout --signal=TERM --kill-after=2 8s bash -c "$1" >"$tmp" 2>&1; then
+      redact_stream < "$tmp" > "$target" || { echo "$name: redaction failed" >> "$ERRORS"; STATUS=3; }
+    else
+      local rc=$?
+      printf '%s: command failed or timed out (exit %s)\n' "$name" "$rc" >> "$ERRORS"
+      printf 'collection failed (exit %s)\n' "$rc" > "$target"
+      STATUS=3
+      rm -f -- "$tmp"
+      return 3
+    fi
+    rm -f -- "$tmp"
+  }
+  if [[ $DRY == yes ]]; then
+    cat > "$OUT/plan.txt" <<PLAN
+Read-only collection plan:
+- OS/kernel, memory, storage, filesystem and inode information
+- process list and load average
+- last 200 lines of the operator-selected log (only that file)
+- HTTP status/latency check for the supplied URL
+- checksums and Markdown/JSON summaries
+PLAN
+    exit 0
+  fi
+  # Collector functions keep all operator-controlled values as quoted arguments.
+  collect_os() { printf 'OS: '; . /etc/os-release 2>/dev/null && printf '%s %s\n' "${NAME-unknown}" "${VERSION_ID-unknown}"; uname -a; printf '\nTool versions:\n'; bash --version | head -n 1; curl --version | head -n 1; jq --version 2>/dev/null || true; }
+  collect_memory() { free -h 2>/dev/null || cat /proc/meminfo; }
+  collect_processes() { uptime; ps -eo pid,ppid,stat,%cpu,%mem,comm --sort=-%cpu | head -n 25; }
+  collect_storage() { df -hT; printf '\nInodes:\n'; df -i; }
+  collect_filesystem() { findmnt -rn -o TARGET,SOURCE,FSTYPE,OPTIONS 2>/dev/null | head -n 100 || mount | head -n 100; }
+  collect_http() { curl --max-time 6 --connect-timeout 3 -sS -o /dev/null -w 'url: %{url_effective}\nhttp_code: %{http_code}\ntime_total_seconds: %{time_total}\nremote_ip: %{remote_ip}\n' -- "$SERVICE"; }
+  collect_log() { tail -n 200 -- "$LOGFILE"; }
+  export SERVICE LOGFILE
+  export -f collect_os collect_memory collect_processes collect_storage collect_filesystem collect_http collect_log
+
+  active=0
+  for name in os memory processes storage filesystem http; do
+    collect_one "$name" "collect_$name" &
+    ((active+=1))
+    if (( active >= PARALLEL )); then
+      wait -n || STATUS=3
+      active=$((active-1))
+    fi
+  done
+  if [[ -f $LOGFILE && ! -L $LOGFILE && -r $LOGFILE ]]; then
+    collect_one log collect_log &
+    ((active+=1))
+  else
+    printf 'log: not a readable regular non-symlink file\n' >> "$ERRORS"
+    printf 'log collection skipped: file is not readable/regular or is a symlink\n' > "$OUT/raw/log.txt"
+    STATUS=3
+  fi
+  while (( active > 0 )); do wait -n || STATUS=3; active=$((active-1)); done
+
+  # Build checksums only for collected evidence files; exclude the checksum manifest itself.
+  (cd "$OUT/raw" && find . -maxdepth 1 -type f -name '*.txt' -print0 | sort -z | xargs -0 -r sha256sum) > "$OUT/checksums.sha256" || STATUS=3
+  collected_at=$(date -Is)
+  jq -n --arg collected_at "$collected_at" --arg window "$WINDOW" --arg service "$SERVICE" \
+    --arg status "$([[ $STATUS == 0 ]] && echo complete || echo partial)" \
+    --arg errors "$(cat "$ERRORS")" \
+    --argjson files "$(find "$OUT/raw" -maxdepth 1 -type f -name '*.txt' | wc -l)" \
+    '{collected_at:$collected_at,window:$window,service:$service,status:$status,files:$files,errors:$errors}' > "$OUT/report.json"
+  {
+    printf '# Incident collection report\n\n'
+    printf -- '- Collected at: %s\n- Window requested: %s\n- Service: %s\n- Status: %s\n\n' "$collected_at" "$WINDOW" "$SERVICE" "$([[ $STATUS == 0 ]] && echo complete || echo partial)"
+    printf '## Summary\n\n'
+    if [[ -s $ERRORS ]]; then printf 'Some collectors did not complete:\n\n'; sed 's/^/- /' "$ERRORS"; printf '\n'; else printf 'All collectors completed.\n\n'; fi
+    for f in "$OUT"/raw/*.txt; do
+      [[ -f $f ]] || continue
+      name=${f##*/}; name=${name%.txt}
+      printf '## %s\n\n```text\n' "$name"
+      cat -- "$f"
+      printf '\n```\n\n'
+    done
+    printf '## Checksums\n\n```text\n'; cat "$OUT/checksums.sha256"; printf '```\n'
+  } > "$OUT/report.md"
+  printf '%s\n' "$STATUS" > "$OUT/exit-status"
+  exit "$STATUS"
+fi
+
+OUTPUT='' WINDOW='' SERVICE='' LOGFILE='' PARALLEL=4 CONFIG='' TIMEOUT=60s DRY=no
+while (($#)); do
+  case $1 in
+    --output) (($# >= 2)) || { usage >&2; exit 2; }; OUTPUT=$2; shift 2;;
+    --window) (($# >= 2)) || { usage >&2; exit 2; }; WINDOW=$2; shift 2;;
+    --service) (($# >= 2)) || { usage >&2; exit 2; }; SERVICE=$2; shift 2;;
+    --log) (($# >= 2)) || { usage >&2; exit 2; }; LOGFILE=$2; shift 2;;
+    --max-parallel) (($# >= 2)) || { usage >&2; exit 2; }; PARALLEL=$2; shift 2;;
+    --redact-config) (($# >= 2)) || { usage >&2; exit 2; }; CONFIG=$2; shift 2;;
+    --timeout) (($# >= 2)) || { usage >&2; exit 2; }; TIMEOUT=$2; shift 2;;
+    --dry-run) DRY=yes; shift;;
+    --help|-h) usage; exit 0;;
+    --version) printf 'incident-collect %s\\n' "$VERSION"; exit 0;;
+    *) log ERROR "unknown option: $1"; usage >&2; exit 2;;
+  esac
+done
+
+[[ -n $OUTPUT && -n $WINDOW && -n $SERVICE && -n $LOGFILE && -n $CONFIG ]] || { usage >&2; exit 2; }
+
+parse_duration "$WINDOW" || fail 'invalid --window (use e.g. 5m, 30s, 1h; max 24h)'
+WINDOW_SECONDS=$REPLY
+
+parse_duration "$TIMEOUT" || fail 'invalid --timeout (use e.g. 60s, 5m; max 24h)'
+TIMEOUT_SECONDS=$REPLY
+
+[[ $PARALLEL =~ ^[1-9][0-9]*$ ]] && (( PARALLEL <= 16 )) || fail '--max-parallel must be 1..16'
+[[ $SERVICE =~ ^https?://[^[:space:]]+$ ]] || fail '--service must be an http:// or https:// URL'
+[[ -f $CONFIG && -r $CONFIG ]] || fail '--redact-config must be a readable file'
+[[ ! -e $OUTPUT && ! -L $OUTPUT ]] || fail "output already exists; refusing to overwrite: $OUTPUT"
+parent=$(dirname -- "$OUTPUT")
+[[ -d $parent && -w $parent ]] || fail 'output parent directory must exist and be writable'
+command -v timeout >/dev/null || fail 'required command missing: timeout'
+command -v jq >/dev/null || fail 'required command missing: jq'
+command -v curl >/dev/null || fail 'required command missing: curl'
+if [[ $DRY == yes ]]; then
+  printf 'DRY RUN: would create %s\n' "$OUTPUT"
+  printf 'Window: %s (%ss), service: %s, log: %s, parallel: %s, overall timeout: %s\n' "$WINDOW" "$WINDOW_SECONDS" "$SERVICE" "$LOGFILE" "$PARALLEL" "$TIMEOUT"
+  printf 'Would collect read-only system/process/storage data, selected log tail, HTTP probe, hashes, Markdown and JSON.\n'
+  exit 0
+fi
+umask 077
+mkdir -- "$OUTPUT" || fail 'cannot create output directory'
+# Keep the output private by default; output is new and never overwrites existing data.
+set +e
+timeout --signal=TERM --kill-after=3 "${TIMEOUT_SECONDS}s" "$SELF_DIR/incident-collect" --_worker "$OUTPUT" "$WINDOW" "$SERVICE" "$LOGFILE" "$PARALLEL" "$CONFIG" "$DRY"
+rc=$?
+set -e
+case $rc in
+  0) log INFO "collection complete: $OUTPUT";;
+  3) log WARN "collection partial; see report: $OUTPUT";;
+  124|137) log ERROR "overall timeout reached; partial output at $OUTPUT"; exit 124;;
+  130|143) log WARN "collection interrupted; partial output at $OUTPUT"; exit 130;;
+  *) log ERROR "collection failed (exit $rc); output retained at $OUTPUT"; exit 1;;
+esac
+exit "$rc"

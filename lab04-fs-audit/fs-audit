@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+# Аудит файлового дерева по INI-подобной политике.
+set -Eeuo pipefail
+
+VERSION=1.0.0
+ROOT_DIR=""
+POLICY=""
+FORMAT=text
+FIX=0
+DRY_RUN=0
+
+usage() {
+    cat <<'EOF'
+Usage: fs-audit --root DIR --policy FILE [--format text|json] [--fix [--dry-run]]
+
+Options:
+  --root DIR       Проверяемый каталог
+  --policy FILE    INI-подобная политика
+  --format FORMAT  text или json
+  --fix            Исправить поддерживаемые нарушения прав
+  --dry-run        Показать исправления без изменений (только с --fix)
+  --help           Справка
+  --version        Версия
+
+Автоматически исправляется только world-writable: снимается право записи для others.
+Удаление файлов и смена владельцев/групп не выполняются.
+EOF
+}
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
+
+while (($#)); do
+    case $1 in
+        --root) (($# >= 2)) || die "--root требует значение"; ROOT_DIR=$2; shift 2 ;;
+        --policy) (($# >= 2)) || die "--policy требует значение"; POLICY=$2; shift 2 ;;
+        --format) (($# >= 2)) || die "--format требует значение"; FORMAT=$2; shift 2 ;;
+        --fix) FIX=1; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        --help) usage; exit 0 ;;
+        --version) printf 'fs-audit %s\n' "$VERSION"; exit 0 ;;
+        *) die "неизвестный параметр: $1" ;;
+    esac
+done
+
+[[ -n $ROOT_DIR && -d $ROOT_DIR ]] || die "корень не существует или не является каталогом"
+[[ -n $POLICY && -f $POLICY && -r $POLICY ]] || die "политика не найдена или недоступна для чтения"
+[[ $FORMAT == text || $FORMAT == json ]] || die "--format должен быть text или json"
+(( DRY_RUN == 0 || FIX == 1 )) || die "--dry-run допустим только вместе с --fix"
+command -v find >/dev/null 2>&1 || die "не найдена find"
+command -v stat >/dev/null 2>&1 || die "не найдена stat"
+command -v sha256sum >/dev/null 2>&1 || die "не найдена sha256sum"
+if [[ $FORMAT == json ]]; then command -v jq >/dev/null 2>&1 || die "для JSON требуется jq"; fi
+
+ROOT_DIR=$(cd -- "$ROOT_DIR" && pwd -P)
+POLICY="$(cd -- "$(dirname -- "$POLICY")" && pwd -P)/$(basename -- "$POLICY")"
+
+WORLD_WRITABLE=0
+ALLOWED_OWNERS=""
+ALLOWED_GROUPS=""
+MAX_SIZE_BYTES=0
+REQUIRED_EXTENSIONS=""
+FORBIDDEN_EXTENSIONS=""
+ALLOW_EXTERNAL_SYMLINKS=0
+FORBID_SETUID=1
+FORBID_SETGID=1
+REQUIRED_FILES=""
+FORBIDDEN_FILES=""
+declare -A EXPECTED_HASHES=()
+
+trim() {
+    local value=$1
+    value="${value#"${value%%[!$' \t\r\n']*}"}"
+    value="${value%"${value##*[!$' \t\r\n']}"}"
+    REPLY=$value
+}
+
+while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    [[ $line == *=* ]] || continue
+    key=${line%%=*}
+    value=${line#*=}
+    trim "$key"; key=$REPLY
+    trim "$value"; value=$REPLY
+    [[ -n $key ]] || continue
+    case $key in
+        world_writable|allow_external_symlinks|forbid_setuid|forbid_setgid)
+            [[ $value == true || $value == false ]] || die "$key: ожидается true или false"
+            case $key in
+                world_writable) [[ $value == true ]] && WORLD_WRITABLE=1 || WORLD_WRITABLE=0 ;;
+                allow_external_symlinks) [[ $value == true ]] && ALLOW_EXTERNAL_SYMLINKS=1 || ALLOW_EXTERNAL_SYMLINKS=0 ;;
+                forbid_setuid) [[ $value == true ]] && FORBID_SETUID=1 || FORBID_SETUID=0 ;;
+                forbid_setgid) [[ $value == true ]] && FORBID_SETGID=1 || FORBID_SETGID=0 ;;
+            esac ;;
+        allowed_owners) ALLOWED_OWNERS=$value ;;
+        allowed_groups) ALLOWED_GROUPS=$value ;;
+        max_size_bytes) [[ $value =~ ^[0-9]+$ ]] || die "max_size_bytes должен быть числом"; MAX_SIZE_BYTES=$value ;;
+        required_extensions) REQUIRED_EXTENSIONS=$value ;;
+        forbidden_extensions) FORBIDDEN_EXTENSIONS=$value ;;
+        required_files) REQUIRED_FILES=$value ;;
+        forbidden_files) FORBIDDEN_FILES=$value ;;
+        sha256.*)
+            [[ $value =~ ^[a-fA-F0-9]{64}$ ]] || die "некорректный SHA-256 для $key"
+            EXPECTED_HASHES["${key#sha256.}"]=$value ;;
+        *) die "неизвестный ключ политики: $key" ;;
+    esac
+done < "$POLICY"
+
+declare -a IDS=() PATHS=() ACTUALS=() EXPECTEDS=() SEVERITIES=()
+add_finding() {
+    IDS+=("$1"); PATHS+=("$2"); ACTUALS+=("$3"); EXPECTEDS+=("$4"); SEVERITIES+=("$5")
+}
+is_csv_member() {
+    local list=$1 item=$2 part
+    local -a parts=()
+    IFS=',' read -r -a parts <<< "$list"
+    for part in "${parts[@]}"; do
+        trim "$part"
+        [[ $REPLY == "$item" ]] && return 0
+    done
+    return 1
+}
+
+tmp_list=$(mktemp)
+backup_file="$ROOT_DIR/.fs-audit-metadata-$(date +%Y%m%d%H%M%S)-$$.tsv"
+cleanup() { rm -f -- "$tmp_list"; }
+trap cleanup EXIT
+find "$ROOT_DIR" -mindepth 1 -print0 > "$tmp_list"
+
+while IFS= read -r -d '' path; do
+    rel=${path#"$ROOT_DIR"/}
+    if [[ -L $path ]]; then
+        target=$(readlink -- "$path")
+        resolved=$(realpath -m -- "$path" 2>/dev/null || true)
+        if (( ALLOW_EXTERNAL_SYMLINKS == 0 )) &&
+           [[ -n $resolved && $resolved != "$ROOT_DIR" && $resolved != "$ROOT_DIR/"* ]]; then
+            add_finding "SYMLINK_OUTSIDE_ROOT" "$rel" "$target" "target inside root" "high"
+        fi
+        continue
+    fi
+    [[ -e $path ]] || continue
+
+    mode=$(stat -c '%a' -- "$path" 2>/dev/null) || continue
+    owner=$(stat -c '%U' -- "$path" 2>/dev/null) || continue
+    group=$(stat -c '%G' -- "$path" 2>/dev/null) || continue
+    size=$(stat -c '%s' -- "$path" 2>/dev/null) || continue
+    mode_value=$((8#$mode))
+
+    if (( WORLD_WRITABLE == 1 && (mode_value & 2) != 0 )); then
+        add_finding "WORLD_WRITABLE" "$rel" "$mode" "others-write bit unset" "high"
+        if (( FIX == 1 )); then
+            if (( DRY_RUN == 1 )); then
+                printf 'DRY-RUN: chmod o-w -- %q\n' "$path" >&2
+            else
+                if [[ ! -e $backup_file ]]; then
+                    printf 'path\tmode\towner\tgroup\n' > "$backup_file"
+                fi
+                printf '%q\t%s\t%s\t%s\n' "$rel" "$mode" "$owner" "$group" >> "$backup_file"
+                # Повторная проверка перед изменением уменьшает, но не устраняет TOCTOU.
+                if [[ -e $path && ! -L $path ]]; then
+                    chmod o-w -- "$path" || add_finding "FIX_FAILED" "$rel" "chmod failed" "permission changed" "high"
+                else
+                    add_finding "FIX_SKIPPED" "$rel" "object changed or disappeared" "unchanged object" "high"
+                fi
+            fi
+        fi
+    fi
+
+    if [[ -n $ALLOWED_OWNERS ]] && ! is_csv_member "$ALLOWED_OWNERS" "$owner"; then
+        add_finding "OWNER_NOT_ALLOWED" "$rel" "$owner" "$ALLOWED_OWNERS" "medium"
+    fi
+    if [[ -n $ALLOWED_GROUPS ]] && ! is_csv_member "$ALLOWED_GROUPS" "$group"; then
+        add_finding "GROUP_NOT_ALLOWED" "$rel" "$group" "$ALLOWED_GROUPS" "medium"
+    fi
+    if (( MAX_SIZE_BYTES > 0 && size > MAX_SIZE_BYTES )); then
+        add_finding "SIZE_LIMIT" "$rel" "$size" "<=$MAX_SIZE_BYTES" "medium"
+    fi
+
+    base=${rel##*/}
+    ext=""
+    [[ $base == *.* ]] && ext=".${base##*.}"
+    if [[ -n $REQUIRED_EXTENSIONS && -f $path ]] && ! is_csv_member "$REQUIRED_EXTENSIONS" "$ext"; then
+        add_finding "EXTENSION_REQUIRED" "$rel" "${ext:-<none>}" "$REQUIRED_EXTENSIONS" "low"
+    fi
+    if [[ -n $FORBIDDEN_EXTENSIONS ]] && is_csv_member "$FORBIDDEN_EXTENSIONS" "$ext"; then
+        add_finding "EXTENSION_FORBIDDEN" "$rel" "$ext" "not in $FORBIDDEN_EXTENSIONS" "medium"
+    fi
+    if (( FORBID_SETUID == 1 && (mode_value & 2048) != 0 )); then
+        add_finding "SETUID_FORBIDDEN" "$rel" "$mode" "setuid unset" "high"
+    fi
+    if (( FORBID_SETGID == 1 && (mode_value & 1024) != 0 )); then
+        add_finding "SETGID_FORBIDDEN" "$rel" "$mode" "setgid unset" "high"
+    fi
+
+    if [[ -n ${EXPECTED_HASHES[$rel]+present} && -f $path ]]; then
+        actual_hash=$(sha256sum -- "$path" | awk '{print $1}')
+        expected_hash=${EXPECTED_HASHES[$rel]}
+        [[ $actual_hash == "$expected_hash" ]] ||
+            add_finding "SHA256_MISMATCH" "$rel" "$actual_hash" "$expected_hash" "high"
+    fi
+done < "$tmp_list"
+
+check_path_list() {
+    local key=$1 value=$2 item
+    local -a entries=()
+    [[ -n $value ]] || return 0
+    IFS=',' read -r -a entries <<< "$value"
+    for item in "${entries[@]}"; do
+        trim "$item"; item=$REPLY
+        [[ -n $item ]] || continue
+        # Запрещаем абсолютные пути и выход из корня через ..
+        [[ $item != /* && $item != .. && $item != ../* && $item != */../* && $item != */.. ]] ||
+            die "$key содержит путь за пределами корня: $item"
+        case $key in
+            required_files)
+                [[ -e "$ROOT_DIR/$item" || -L "$ROOT_DIR/$item" ]] ||
+                    add_finding "REQUIRED_MISSING" "$item" "missing" "present" "high" ;;
+            forbidden_files)
+                [[ ! -e "$ROOT_DIR/$item" && ! -L "$ROOT_DIR/$item" ]] ||
+                    add_finding "FORBIDDEN_PRESENT" "$item" "present" "absent" "medium" ;;
+        esac
+    done
+}
+check_path_list required_files "$REQUIRED_FILES"
+check_path_list forbidden_files "$FORBIDDEN_FILES"
+
+if (( FIX == 1 && DRY_RUN == 0 )) && [[ -e $backup_file ]]; then
+    printf 'Metadata backup: %s\n' "$backup_file" >&2
+fi
+
+if [[ $FORMAT == json ]]; then
+    {
+        printf '{"findings":['
+        for ((i=0; i<${#IDS[@]}; i++)); do
+            (( i == 0 )) || printf ','
+            jq -cn --arg id "${IDS[i]}" --arg path "${PATHS[i]}" --arg actual "${ACTUALS[i]}" \
+                --arg expected "${EXPECTEDS[i]}" --arg severity "${SEVERITIES[i]}" \
+                '{id:$id,path:$path,actual:$actual,expected:$expected,severity:$severity}'
+        done
+        printf '],"count":%d}\n' "${#IDS[@]}"
+    }
+else
+    if ((${#IDS[@]} == 0)); then
+        echo "OK: нарушений не обнаружено"
+    else
+        printf '%-24s %-30s %-10s %-20s %s\n' ID PATH SEVERITY ACTUAL EXPECTED
+        for ((i=0; i<${#IDS[@]}; i++)); do
+            printf '%-24s %q %-10s %q %q\n' "${IDS[i]}" "${PATHS[i]}" "${SEVERITIES[i]}" "${ACTUALS[i]}" "${EXPECTEDS[i]}"
+        done
+    fi
+fi
+
+((${#IDS[@]} == 0)) && exit 0
+exit 1

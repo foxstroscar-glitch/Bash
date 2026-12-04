@@ -1,0 +1,427 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+PROGRAM_NAME="file-index"
+VERSION="1.0.0"
+ROOT_DIR=""
+OUTPUT_FILE=""
+FORMAT="csv"
+EXCLUDE_PATTERN=""
+MAX_SIZE=""
+DRY_RUN=false
+TEMP_FILE=""
+SCAN_LIST=""
+LOG_LEVEL="INFO"
+
+log() {
+    local level="$1"
+    shift
+
+    local message_level
+    local current_level
+
+    case "$level" in
+        DEBUG) message_level=0 ;;
+        INFO)  message_level=1 ;;
+        WARN)  message_level=2 ;;
+        ERROR) message_level=3 ;;
+        *)
+            return 1
+            ;;
+    esac
+
+    case "$LOG_LEVEL" in
+        DEBUG) current_level=0 ;;
+        INFO)  current_level=1 ;;
+        WARN)  current_level=2 ;;
+        ERROR) current_level=3 ;;
+        *)
+            return 1
+            ;;
+    esac
+
+    if (( message_level >= current_level )); then
+        printf '%s: %s\n' "$level" "$*" >&2
+    fi
+}
+
+show_version() {
+    echo "$PROGRAM_NAME version $VERSION"
+}
+
+show_help() {
+    echo "Usage: $PROGRAM_NAME [OPTIONS]"
+    echo
+    echo "Options:"
+    echo "  --root DIR          Directory to index"
+    echo "  --output FILE       Output file"
+    echo "  --format FORMAT     Output format: csv or jsonl"
+    echo "  --exclude PATTERN   Exclude files matching pattern"
+    echo "  --max-size BYTES    Maximum file size"
+    echo "  --dry-run           Show result without writing output"
+    echo "  --log-level LEVEL   Logging level: DEBUG, INFO, WARN, ERROR"
+    echo "  --help              Show help"
+    echo "  --version           Show version"
+}
+
+csv_escape() {
+    local value="$1"
+
+    # Удваиваем кавычки внутри значения
+    value=${value//\"/\"\"}
+
+    # Заключаем значение в двойные кавычки
+    printf '"%s"' "$value"
+}
+
+
+process_file() {
+    local file="$1"
+
+    local absolute_path
+    local file_size
+    local modified_time
+    local file_type
+    local file_hash
+    local owner
+    local group
+
+    absolute_path=$(realpath -e -- "$file") || {
+        printf 'WARN: не удалось получить абсолютный путь: %s\n' "$file" >&2
+        return 1
+    }
+
+    file_size=$(stat -c '%s' -- "$file") || {
+        printf 'WARN: не удалось получить размер: %s\n' "$file" >&2
+        return 1
+    }
+
+    if [[ -n "$MAX_SIZE" && "$file_size" -gt "$MAX_SIZE" ]]; then
+        return 0
+    fi
+
+    modified_time=$(stat -c '%Y' -- "$file") || {
+        printf 'WARN: не удалось получить время изменения: %s\n' "$file" >&2
+        return 1
+    }
+
+    file_type=$(file --brief --mime-type -- "$file") || {
+        printf 'WARN: не удалось определить тип: %s\n' "$file" >&2
+        return 1
+    }
+
+    file_hash=$(sha256sum < "$file") || {
+        printf 'WARN: не удалось вычислить SHA-256: %s\n' "$file" >&2
+        return 1
+    }
+
+    file_hash=${file_hash%% *}
+
+    owner=$(stat -c '%U' -- "$file") || return 1
+    group=$(stat -c '%G' -- "$file") || return 1
+
+    serialize_record \
+        "$absolute_path" \
+        "$file_size" \
+        "$modified_time" \
+        "$file_type" \
+        "$file_hash" \
+        "$owner" \
+        "$group"
+}
+
+
+serialize_csv() {
+    csv_escape "$1"
+    printf ','
+
+    csv_escape "$2"
+    printf ','
+
+    csv_escape "$3"
+    printf ','
+
+    csv_escape "$4"
+    printf ','
+
+    csv_escape "$5"
+    printf ','
+
+    csv_escape "$6"
+    printf ','
+
+    csv_escape "$7"
+    printf '\n'
+}
+
+
+serialize_jsonl() {
+    jq -cn \
+        --arg path "$1" \
+        --argjson size "$2" \
+        --argjson modified "$3" \
+        --arg type "$4" \
+        --arg sha256 "$5" \
+        --arg owner "$6" \
+        --arg group "$7" \
+        '{
+            path: $path,
+            size: $size,
+            modified: $modified,
+            type: $type,
+            sha256: $sha256,
+            owner: $owner,
+            group: $group
+        }'
+}
+
+serialize_record() {
+    if [[ "$FORMAT" == "csv" ]]; then
+        serialize_csv "$@"
+    else
+        serialize_jsonl "$@"
+    fi
+}
+
+
+
+scan_files() {
+    log INFO "Starting scan of: $ROOT_ABS"
+
+    # Создаём временный файл со списком найденных файлов.
+    SCAN_LIST=$(mktemp "$OUTPUT_DIR_ABS/.file-index-list.XXXXXX")
+
+    # Массив аргументов для find.
+    local -a find_args
+
+    find_args=("$ROOT_ABS" -type f)
+
+    # Не индексируем итоговый файл.
+    find_args+=( ! -path "$OUTPUT_ABS" )
+
+    # Исключаем временный файл результата, если он создан.
+    if [[ -n "$TEMP_FILE" ]]; then
+        find_args+=( ! -path "$TEMP_FILE" )
+    fi
+
+    # Исключаем сам список найденных файлов.
+    find_args+=( ! -path "$SCAN_LIST" )
+
+    # Исключаем файлы по заданному шаблону.
+    if [[ -n "$EXCLUDE_PATTERN" ]]; then
+        find_args+=( ! -name "$EXCLUDE_PATTERN" )
+    fi
+
+    # Просим find выводить пути с NUL-разделителями.
+    find_args+=( -print0 )
+
+    log DEBUG "Find arguments: ${find_args[*]}"
+
+    # Сначала полностью получаем список файлов.
+    if ! find "${find_args[@]}" > "$SCAN_LIST"; then
+        log ERROR "Failed to scan directory: $ROOT_ABS"
+        return 1
+    fi
+
+    log INFO "File list created successfully"
+    log DEBUG "Scan list: $SCAN_LIST"
+
+    # Заголовок CSV.
+    if [[ "$FORMAT" == "csv" ]]; then
+        serialize_csv \
+            "path" "size" "modified" "type" "sha256" "owner" "group"
+    fi
+
+    # Последовательно обрабатываем каждый найденный файл.
+    while IFS= read -r -d '' file; do
+        if ! process_file "$file"; then
+            log ERROR "Failed to process file: $file"
+            return 1
+        fi
+    done < "$SCAN_LIST"
+
+    log INFO "Scanning completed"
+}
+
+
+cleanup() {
+    if [[ -n "${TEMP_FILE:-}" && -e "$TEMP_FILE" ]]; then
+        rm -f -- "$TEMP_FILE"
+    fi
+
+    if [[ -n "${SCAN_LIST:-}" && -e "$SCAN_LIST" ]]; then
+        rm -f -- "$SCAN_LIST"
+    fi
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --help)
+            show_help
+            exit 0
+            ;;
+
+        --log-level)
+            if [[ $# -lt 2 ]]; then
+                printf 'ERROR: --log-level requires an argument\n' >&2
+                exit 1
+            fi
+
+            LOG_LEVEL="${2^^}"
+            shift 2
+            ;;
+
+        --version)
+            show_version
+            exit 0
+            ;;
+
+        --root)
+            if [[ $# -lt 2 ]]; then
+                printf "ERROR: для --root требуется путь\n" >&2
+                exit 2
+            fi
+
+            ROOT_DIR="$2"
+            shift 2
+            ;;
+
+        --output)
+            if [[ $# -lt 2 ]]; then
+                printf "ERROR: для --output требуется путь\n" >&2
+                exit 2
+            fi
+
+            OUTPUT_FILE="$2"
+            shift 2
+            ;;
+
+        --format)
+            if [[ $# -lt 2 ]]; then
+                printf "ERROR: для --format требуется значение\n" >&2
+                exit 2
+            fi
+
+            FORMAT="$2"
+            shift 2
+            ;;
+
+        --exclude)
+            if [[ $# -lt 2 ]]; then
+                printf "ERROR: для --exclude требуется шаблон\n" >&2
+                exit 2
+            fi
+
+            EXCLUDE_PATTERN="$2"
+            shift 2
+            ;; 
+        
+        --max-size)
+            if [[ $# -lt 2 ]]; then
+                printf "ERROR: для --max-size требуется число\n" >&2
+                exit 2
+            fi
+
+            MAX_SIZE="$2"
+            shift 2
+            ;;
+
+        --dry-run)
+            DRY_RUN=true
+            shift
+            ;;
+        *)
+            echo "ERROR: неизвестный параметр: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [[ -z "$ROOT_DIR" ]]; then
+    printf "ERROR: не указан обязательный параметр --root\n" >&2
+    exit 2
+fi
+
+if [[ -z "$OUTPUT_FILE" ]]; then
+    printf "ERROR: не указан обязательный параметр --output\n" >&2
+    exit 2
+fi
+
+if [[ "$FORMAT" != "csv" && "$FORMAT" != "jsonl" ]]; then
+    printf "ERROR: допустимые форматы: csv, jsonl\n" >&2
+    exit 2
+fi
+
+case "$LOG_LEVEL" in
+    DEBUG|INFO|WARN|ERROR)
+        ;;
+    *)
+        printf 'ERROR: Invalid log level: %s\n' "$LOG_LEVEL" >&2
+        exit 2
+        ;;
+esac
+
+if [[ -n "$MAX_SIZE" && ! "$MAX_SIZE" =~ ^[0-9]+$ ]]; then
+    printf "ERROR: --max-size должен быть неотрицательным целым числом\n" >&2
+    exit 2
+fi
+
+if [[ ! -d "$ROOT_DIR" ]]; then
+    printf 'ERROR: каталог не существует: %s\n' "$ROOT_DIR" >&2
+    exit 1
+fi
+
+if [[ ! -r "$ROOT_DIR" ]]; then
+    printf 'ERROR: нет прав на чтение каталога: %s\n' "$ROOT_DIR" >&2
+    exit 1
+fi
+
+if [[ ! -x "$ROOT_DIR" ]]; then
+    printf 'ERROR: нет прав на обход каталога: %s\n' "$ROOT_DIR" >&2
+    exit 1
+fi
+
+OUTPUT_DIR=$(dirname -- "$OUTPUT_FILE")
+
+if [[ ! -d "$OUTPUT_DIR" ]]; then
+    printf 'ERROR: каталог для выходного файла не существует: %s\n' "$OUTPUT_DIR" >&2
+    exit 1
+fi
+
+if [[ ! -w "$OUTPUT_DIR" ]]; then
+    printf 'ERROR: нет прав на запись в каталог: %s\n' "$OUTPUT_DIR" >&2
+    exit 1
+fi
+
+if [[ -e "$OUTPUT_FILE" ]]; then
+    OUTPUT_ABS=$(realpath -e -- "$OUTPUT_FILE")
+else
+    OUTPUT_ABS=$(realpath -m -- "$OUTPUT_FILE")
+fi
+
+ROOT_ABS=$(realpath -e -- "$ROOT_DIR")
+
+if [[ "$OUTPUT_ABS" == "$ROOT_ABS" ]]; then
+    printf 'ERROR: выходной файл не может совпадать с исходным каталогом\n' >&2
+    exit 1
+fi
+
+OUTPUT_DIR_ABS=$(realpath -e -- "$OUTPUT_DIR")
+
+if [[ "$DRY_RUN" == true ]]; then
+    scan_files
+    exit 0
+fi
+
+TEMP_FILE=$(mktemp "$OUTPUT_DIR_ABS/.file-index.XXXXXX")
+
+scan_files > "$TEMP_FILE"
+
+mv -f -- "$TEMP_FILE" "$OUTPUT_ABS"
+
+TEMP_FILE=""

@@ -1,0 +1,44 @@
+Filesystem     Type     Size  Used Avail Use% Mounted on
+none           overlay  3.9G     0  3.9G   0% /usr/lib/modules/6.18.58.1-microsoft-standard-WSL2
+/dev/sdb       ext4      97M   97M     0 100% /usr/src/linux-headers-6.18.58.1-microsoft-standard-WSL2
+none           tmpfs    3.9G  4.0K  3.9G   1% /mnt/wsl
+drivers        9p       112G  104G  7.7G  94% /usr/lib/wsl/drivers
+/dev/sdd       ext4    1007G  2.5G  954G   1% /
+none           tmpfs    3.9G   36K  3.9G   1% /mnt/wslg
+none           overlay  3.9G     0  3.9G   0% /usr/lib/wsl/lib
+rootfs         rootfs   3.9G  3.4M  3.9G   1% /init
+none           tmpfs    3.9G  512K  3.9G   1% /run
+none           tmpfs    3.9G     0  3.9G   0% /run/lock
+none           tmpfs    3.9G     0  3.9G   0% /run/shm
+none           overlay  3.9G   80K  3.9G   1% /mnt/wslg/versions.txt
+none           overlay  3.9G   80K  3.9G   1% /mnt/wslg/doc
+C:\            9p       112G  104G  7.7G  94% /mnt/c
+D:\            9p       932G  851G   81G  92% /mnt/d
+none           tmpfs    1.0M     0  1.0M   0% /run/credentials/systemd-journald.service
+tmpfs          tmpfs    3.9G     0  3.9G   0% /tmp
+none           tmpfs    1.0M     0  1.0M   0% /run/credentials/systemd-resolved.service
+none           tmpfs    1.0M     0  1.0M   0% /run/credentials/[REDACTED_EMAIL]
+tmpfs          tmpfs    791M   12K  791M   1% /run/user/1000
+
+Inodes:
+Filesystem       Inodes   IUsed    IFree IUse% Mounted on
+none            1011554       6  1011548    1% /usr/lib/modules/6.18.58.1-microsoft-standard-WSL2
+/dev/sdb           2256    2247        9  100% /usr/src/linux-headers-6.18.58.1-microsoft-standard-WSL2
+none            1011554       2  1011552    1% /mnt/wsl
+drivers             999 -999001  1000000     - /usr/lib/wsl/drivers
+/dev/sdd       67108864   56652 67052212    1% /
+none            1011554      23  1011531    1% /mnt/wslg
+none            1011554       7  1011547    1% /usr/lib/wsl/lib
+rootfs          1010274      12  1010262    1% /init
+none            1011554     555  1010999    1% /run
+none            1011554       2  1011552    1% /run/lock
+none            1011554       1  1011553    1% /run/shm
+none            1011554      55  1011499    1% /mnt/wslg/versions.txt
+none            1011554      55  1011499    1% /mnt/wslg/doc
+C:\                 999 -999001  1000000     - /mnt/c
+D:\                 999 -999001  1000000     - /mnt/d
+none               1024       1     1023    1% /run/credentials/systemd-journald.service
+tmpfs           1048576       9  1048567    1% /tmp
+none               1024       1     1023    1% /run/credentials/systemd-resolved.service
+none               1024       1     1023    1% /run/credentials/[REDACTED_EMAIL]
+tmpfs            202310      44   202266    1% /run/user/1000

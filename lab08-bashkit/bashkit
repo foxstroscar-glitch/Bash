@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib/libbashkit.sh
+source "$SCRIPT_DIR/lib/libbashkit.sh"
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  bashkit validate --input DIR [--format text|json] [--config FILE]
+  bashkit --help
+
+Validate regular files under DIR. Each file is checked for readability,
+maximum size, and (optionally) an allowed extension list.
+Configuration syntax:
+  max_size:integer=10485760
+  allowed_extensions:string=txt,csv,json
+USAGE
+}
+
+die() {
+  bk_log ERROR "$*"
+  exit 2
+}
+
+if (($# == 0)); then
+  usage >&2
+  exit 2
+fi
+if [[ $1 == --help || $1 == -h ]]; then
+  usage
+  exit 0
+fi
+command_name=$1
+shift
+[[ $command_name == validate ]] || die "unknown command: $command_name"
+
+declare -A options=()
+bk_parse_args options "$@" || exit $?
+[[ ${options[input]+present} ]] || die "--input is required"
+for option_name in "${!options[@]}"; do
+  case $option_name in
+  input | format | config) ;;
+  *) die "unknown option: --$option_name" ;;
+  esac
+done
+
+input=${options[input]}
+format=${options[format]:-text}
+config_file=${options[config]:-}
+[[ $format == text || $format == json ]] || die "--format must be text or json"
+[[ -d $input ]] || die "input directory does not exist: $input"
+[[ -r $input ]] || die "input directory is not readable: $input"
+
+declare -A config=()
+if [[ -n $config_file ]]; then
+  bk_config_load "$config_file" config || exit $?
+fi
+max_size=10485760
+allowed_extensions=
+if [[ ${config[max_size]+present} ]]; then
+  [[ ${config[max_size]} == $'integer\t'* ]] || die "max_size must have integer type"
+  max_size=${config[max_size]#*$'\t'}
+fi
+if [[ ${config[allowed_extensions]+present} ]]; then
+  [[ ${config[allowed_extensions]} == $'string\t'* ]] || die "allowed_extensions must have string type"
+  allowed_extensions=${config[allowed_extensions]#*$'\t'}
+fi
+
+bk_require_commands find stat jq awk || exit $?
+bk_make_tempdir || exit $?
+trap bk_cleanup_tempdir EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+find "$input" -type f -print0 >"$BK_TMP_DIR/paths"
+total=0
+valid=0
+invalid=0
+
+emit_result() {
+  local path=$1 status=$2 reason=$3 size=$4
+  if [[ $format == json ]]; then
+    jq -cn --arg path "$path" --arg status "$status" --arg reason "$reason" \
+      --argjson size "$size" '{path:$path,status:$status,reason:$reason,size:$size}'
+  else
+    printf '%s\t%s\t%s\t%s\n' "$status" "$size" "$reason" "$path"
+  fi
+}
+
+# shellcheck disable=SC2317
+validate_one() {
+  local path=$1 size extension reason=ok status=valid
+  ((total += 1))
+  if [[ ! -r $path ]]; then
+    status=invalid
+    reason=unreadable
+    size=0
+  else
+    size=$(stat -c %s -- "$path") || {
+      status=invalid
+      reason=stat_failed
+      size=0
+    }
+    if [[ $status == valid ]] && ((size > max_size)); then
+      status=invalid
+      reason=too_large
+    fi
+    if [[ $status == valid && -n $allowed_extensions ]]; then
+      extension=${path##*/}
+      if [[ $extension == *.* ]]; then extension=${extension##*.}; else extension=; fi
+      case ",$allowed_extensions," in
+      *",$extension,"*) ;;
+      *)
+        status=invalid
+        reason=extension_not_allowed
+        ;;
+      esac
+    fi
+  fi
+  emit_result "$path" "$status" "$reason" "$size"
+  if [[ $status == valid ]]; then ((valid += 1)); else ((invalid += 1)); fi
+}
+
+if [[ $format == text ]]; then
+  printf 'STATUS\tSIZE\tREASON\tPATH\n'
+fi
+bk_read0_paths "$BK_TMP_DIR/paths" validate_one || exit $?
+
+if [[ $format == json ]]; then
+  jq -cn --argjson total "$total" --argjson valid "$valid" --argjson invalid "$invalid" \
+    '{summary:{total:$total,valid:$valid,invalid:$invalid}}'
+else
+  printf 'Summary: total=%d valid=%d invalid=%d\n' "$total" "$valid" "$invalid"
+fi
+((invalid == 0))

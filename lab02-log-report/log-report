@@ -1,0 +1,443 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+export LC_ALL=C
+
+VERSION="1.0.0"
+
+usage() {
+    cat <<'HELP'
+Usage:
+  log-report --input FILE [OPTIONS]
+
+Options:
+  --input FILE       Input log file, or - for stdin
+  --from ISO_TIME    Include records from this time (inclusive)
+  --to ISO_TIME      Include records until this time (inclusive)
+  --top N            Number of top URLs and IPs (default: 10)
+  --format FORMAT    text or json (default: text)
+  --strict           Stop at the first malformed record
+  --help             Show this help
+  --version          Show version
+
+Supported log format:
+  Combined Log Format with an optional response time in seconds
+  as the final field.
+
+Example:
+  127.0.0.1 - - [07/Nov/2026:12:00:00 +0300] "GET /index.html HTTP/1.1" 200 1024 "-" "Mozilla/5.0" 0.125
+HELP
+}
+
+die() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+INPUT=""
+FROM=""
+TO=""
+TOP=10
+FORMAT="text"
+STRICT=0
+
+while (($#)); do
+    case "$1" in
+        --input)
+            (($# >= 2)) || die "Missing value for --input"
+            INPUT=$2
+            shift 2
+            ;;
+        --from)
+            (($# >= 2)) || die "Missing value for --from"
+            FROM=$2
+            shift 2
+            ;;
+        --to)
+            (($# >= 2)) || die "Missing value for --to"
+            TO=$2
+            shift 2
+            ;;
+        --top)
+            (($# >= 2)) || die "Missing value for --top"
+            TOP=$2
+            shift 2
+            ;;
+        --format)
+            (($# >= 2)) || die "Missing value for --format"
+            FORMAT=$2
+            shift 2
+            ;;
+        --strict)
+            STRICT=1
+            shift
+            ;;
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        --version)
+            printf 'log-report %s\n' "$VERSION"
+            exit 0
+            ;;
+        *)
+            die "Unknown option: $1"
+            ;;
+    esac
+done
+
+[[ -n "$INPUT" ]] || die "Specify --input FILE"
+[[ "$TOP" =~ ^[1-9][0-9]*$ ]] || die "--top must be a positive integer"
+if [[ "$FORMAT" != "text" && "$FORMAT" != "json" ]]; then
+    printf 'ERROR: --format must be text or json\n' >&2
+    exit 2
+fi
+
+if [[ -n "$FROM" || -n "$TO" ]]; then
+    [[ -n "$FROM" && -n "$TO" ]] ||
+        die "Both --from and --to must be specified"
+
+    ISO_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$'
+
+    [[ "$FROM" =~ $ISO_RE ]] ||
+        die "--from must be ISO-8601 with timezone"
+    [[ "$TO" =~ $ISO_RE ]] ||
+        die "--to must be ISO-8601 with timezone"
+
+    FROM_EPOCH=$(date -d "$FROM" +%s 2>/dev/null) ||
+        die "Invalid --from date"
+    TO_EPOCH=$(date -d "$TO" +%s 2>/dev/null) ||
+        die "Invalid --to date"
+
+    ((FROM_EPOCH <= TO_EPOCH)) ||
+        die "--from must not be later than --to"
+else
+    FROM_EPOCH=""
+    TO_EPOCH=""
+fi
+
+if [[ "$INPUT" != "-" && ! -r "$INPUT" ]]; then
+    die "Input file does not exist or is not readable: $INPUT"
+fi
+
+command -v gawk >/dev/null 2>&1 ||
+    die "GNU Awk (gawk) is required"
+
+gawk \
+    -v top="$TOP" \
+    -v format="$FORMAT" \
+    -v strict="$STRICT" \
+    -v from_epoch="$FROM_EPOCH" \
+    -v to_epoch="$TO_EPOCH" \
+    '
+function json_escape(s,    i,c,out) {
+    out = "\""
+
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+
+        if (c == "\"")       out = out "\\\""
+        else if (c == "\\")  out = out "\\\\"
+        else if (c == "\b")  out = out "\\b"
+        else if (c == "\f")  out = out "\\f"
+        else if (c == "\n")  out = out "\\n"
+        else if (c == "\r")  out = out "\\r"
+        else if (c == "\t")  out = out "\\t"
+        else                 out = out c
+    }
+
+    return out "\""
+}
+
+function timestamp_to_epoch(value,    a,month,months,offset,sign,hour,minute,epoch,check) {
+    split(value, a, /[\/: ]/)
+
+    if (length(a) != 7)
+        return -1
+
+    months["Jan"] = 1
+    months["Feb"] = 2
+    months["Mar"] = 3
+    months["Apr"] = 4
+    months["May"] = 5
+    months["Jun"] = 6
+    months["Jul"] = 7
+    months["Aug"] = 8
+    months["Sep"] = 9
+    months["Oct"] = 10
+    months["Nov"] = 11
+    months["Dec"] = 12
+
+    month = months[a[2]]
+
+    if (!month)
+        return -1
+
+    if (a[1] !~ /^[0-9][0-9]$/ ||
+        a[3] !~ /^[0-9]{4}$/ ||
+        a[4] !~ /^[0-9]{2}$/ ||
+        a[5] !~ /^[0-9]{2}$/ ||
+        a[6] !~ /^[0-9]{2}$/)
+        return -1
+
+    if (a[7] !~ /^[+-][0-9]{4}$/)
+        return -1
+
+    if (a[4] > 23 || a[5] > 59 || a[6] > 59)
+        return -1
+
+    offset = substr(a[7], 2)
+    hour = substr(offset, 1, 2) + 0
+    minute = substr(offset, 3, 2) + 0
+
+    if (hour > 23 || minute > 59)
+        return -1
+
+    sign = (substr(a[7], 1, 1) == "+" ? 1 : -1)
+
+    epoch = mktime(a[3] " " month " " a[1] " " a[4] " " a[5] " " a[6], 1)
+
+    if (epoch < 0)
+        return -1
+
+    check = strftime("%Y %m %d %H %M %S", epoch, 1)
+
+    if (check != sprintf("%04d %02d %02d %02d %02d %02d", a[3], month, a[1], a[4], a[5], a[6]))
+        return -1
+
+    return epoch - sign * (hour * 3600 + minute * 60)
+}
+
+function percentile(p,    position) {
+    if (duration_count == 0)
+        return "null"
+
+    position = int(p * duration_count)
+
+    if (position < p * duration_count)
+        position++
+
+    if (position < 1)
+        position = 1
+
+    return sprintf("%.6f", durations[position])
+}
+
+function by_url(i1, v1, i2, v2) {
+    if (url_count[i1] != url_count[i2])
+        return url_count[i1] > url_count[i2] ? -1 : 1
+
+    if (i1 < i2)
+        return -1
+    if (i1 > i2)
+        return 1
+    return 0
+}
+
+function by_ip(i1, v1, i2, v2) {
+    if (ip_errors[i1] != ip_errors[i2])
+        return ip_errors[i1] > ip_errors[i2] ? -1 : 1
+
+    if (i1 < i2)
+        return -1
+    if (i1 > i2)
+        return 1
+    return 0
+}
+
+function print_text(    i,n) {
+    print "HTTP LOG REPORT"
+    print "=============="
+    printf "Total requests: %d\n", requests
+    printf "2xx responses:  %d\n", classes["2xx"]
+    printf "3xx responses:  %d\n", classes["3xx"]
+    printf "4xx responses:  %d\n", classes["4xx"]
+    printf "5xx responses:  %d\n", classes["5xx"]
+    printf "Transferred:    %d bytes\n", total_bytes
+    printf "Malformed lines: %d\n", malformed
+    print ""
+
+    print "RESPONSE TIME"
+    print "-------------"
+
+    if (duration_count == 0) {
+        print "p50: N/A"
+        print "p95: N/A"
+        print "p99: N/A"
+    } else {
+        printf "p50: %s seconds\n", percentile(0.50)
+        printf "p95: %s seconds\n", percentile(0.95)
+        printf "p99: %s seconds\n", percentile(0.99)
+    }
+
+    print ""
+    print "TOP URLS"
+    print "--------"
+
+    n = asorti(url_count, sorted_urls, "by_url")
+
+    for (i = 1; i <= n && i <= top; i++)
+        printf "%d. %s (%d requests)\n", i, sorted_urls[i], url_count[sorted_urls[i]]
+
+    print ""
+    print "TOP IPs BY ERRORS"
+    print "-----------------"
+
+    n = asorti(ip_errors, sorted_ips, "by_ip")
+
+    for (i = 1; i <= n && i <= top; i++)
+        printf "%d. %s (%d errors)\n", i, sorted_ips[i], ip_errors[sorted_ips[i]]
+}
+
+function print_json(    i,n,first) {
+    printf "{\n"
+    printf "  \"requests\": %d,\n", requests
+    printf "  \"responses\": {\n"
+    printf "    \"2xx\": %d,\n", classes["2xx"]
+    printf "    \"3xx\": %d,\n", classes["3xx"]
+    printf "    \"4xx\": %d,\n", classes["4xx"]
+    printf "    \"5xx\": %d\n", classes["5xx"]
+    printf "  },\n"
+    printf "  \"transferred_bytes\": %d,\n", total_bytes
+    printf "  \"malformed_lines\": %d,\n", malformed
+    printf "  \"response_time_seconds\": {\n"
+    printf "    \"p50\": %s,\n", percentile(0.50)
+    printf "    \"p95\": %s,\n", percentile(0.95)
+    printf "    \"p99\": %s\n", percentile(0.99)
+    printf "  },\n"
+
+    printf "  \"top_urls\": [\n"
+    n = asorti(url_count, sorted_urls, "by_url")
+
+    for (i = 1; i <= n && i <= top; i++) {
+        printf "    {\"url\": %s, \"requests\": %d}%s\n",
+            json_escape(sorted_urls[i]),
+            url_count[sorted_urls[i]],
+            (i < n && i < top ? "," : "")
+    }
+
+    printf "  ],\n"
+    printf "  \"top_ips_by_errors\": [\n"
+    n = asorti(ip_errors, sorted_ips, "by_ip")
+
+    for (i = 1; i <= n && i <= top; i++) {
+        printf "    {\"ip\": %s, \"errors\": %d}%s\n",
+            json_escape(sorted_ips[i]),
+            ip_errors[sorted_ips[i]],
+            (i < n && i < top ? "," : "")
+    }
+
+    printf "  ]\n"
+    printf "}\n"
+}
+
+BEGIN {
+    requests = 0
+    total_bytes = 0
+    malformed = 0
+    duration_count = 0
+}
+
+{
+    line_number = FNR
+    line = $0
+
+    # Extract the main fields of Combined Log Format.
+    if (!match(line, /^([^ ]+) [^ ]+ [^ ]+ \[([^]]+)\] "([^"]*)" ([0-9][0-9][0-9]) ([0-9]+|-)(.*)$/, field)) {
+        malformed++
+        if (strict) {
+            printf "ERROR: malformed record at line %d\n", line_number > "/dev/stderr"
+            failed = 1
+            exit 2
+        }
+        next
+    }
+
+    ip = field[1]
+    timestamp = field[2]
+    request = field[3]
+    status = field[4] + 0
+    bytes = field[5]
+    remainder = field[6]
+
+    # Validate the quoted referer and user-agent.
+    # The optional final field is response time in seconds.
+    if (remainder !~ /^ "[^"]*" "[^"]*"( [0-9]+([.][0-9]+)?)?$/) {
+        malformed++
+        if (strict) {
+            printf "ERROR: malformed record at line %d\n", line_number > "/dev/stderr"
+            failed = 1
+            exit 2
+        }
+        next
+    }
+
+    if (request !~ /^[A-Z]+ [^[:space:]]+ HTTP\/[0-9.]+$/ ||
+        status < 100 || status > 599) {
+        malformed++
+        if (strict) {
+            printf "ERROR: invalid request or status at line %d\n", line_number > "/dev/stderr"
+            failed = 1
+            exit 2
+        }
+        next
+    }
+
+    epoch = timestamp_to_epoch(timestamp)
+
+    if (epoch < 0) {
+        malformed++
+        if (strict) {
+            printf "ERROR: invalid timestamp at line %d\n", line_number > "/dev/stderr"
+            failed = 1
+            exit 2
+        }
+        next
+    }
+
+    if (from_epoch != "" && epoch < from_epoch)
+        next
+
+    if (to_epoch != "" && epoch > to_epoch)
+        next
+
+    split(request, request_parts, " ")
+    url = request_parts[2]
+
+    requests++
+    url_count[url]++
+
+    if (status >= 200 && status < 300)
+        classes["2xx"]++
+    else if (status >= 300 && status < 400)
+        classes["3xx"]++
+    else if (status >= 400 && status < 500) {
+        classes["4xx"]++
+        ip_errors[ip]++
+    } else if (status >= 500 && status < 600) {
+        classes["5xx"]++
+        ip_errors[ip]++
+    }
+
+    if (bytes != "-")
+        total_bytes += bytes
+
+    if (match(remainder, / [0-9]+([.][0-9]+)?$/)) {
+        duration = substr(remainder, RSTART + 1) + 0
+        durations[++duration_count] = duration
+    }
+}
+
+END {
+    if (failed)
+        exit 2
+
+    if (duration_count > 0)
+        asort(durations)
+
+    if (format == "json")
+        print_json()
+    else
+        print_text()
+}
+' "$INPUT"

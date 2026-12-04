@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# HTTP service monitor. Only endpoints explicitly listed in the config are queried.
+set -Eeuo pipefail
+
+VERSION=1.0.0
+CONFIG=''
+FORMAT=text
+ONCE=0
+INTERVAL=60
+CONNECT_TIMEOUT=3
+TOTAL_TIMEOUT=10
+RETRIES=1
+
+usage() {
+cat <<'EOF'
+Usage: http-probe --config FILE [OPTIONS]
+  --config FILE          TSV: NAME<TAB>URL<TAB>BODY_REGEX<TAB>REQUIRED_HEADERS
+  --format text|jsonl|prometheus
+  --once                 Выполнить один цикл (по умолчанию)
+  --interval SECONDS     Периодический режим; включает повторные циклы
+  --connect-timeout SEC  Тайм-аут соединения (по умолчанию 3)
+  --timeout SEC          Общий тайм-аут запроса (по умолчанию 10)
+  --retries N            Число повторов после первой попытки (по умолчанию 1)
+  --help | --version
+
+REQUIRED_HEADERS — имена обязательных заголовков через запятую; "-" означает нет.
+BODY_REGEX — регулярное выражение для тела ответа; "-" означает без проверки.
+Разрешены только URL со схемами http:// и https://.
+EOF
+}
+die(){ printf 'ERROR: %s\n' "$*" >&2; exit 2; }
+number(){ [[ $1 =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v n="$1" 'BEGIN{exit !(n>0 && n<=3600)}'; }
+
+while (($#)); do
+ case $1 in
+  --config) (($#>1)) || die "--config requires a value"; CONFIG=$2; shift 2;;
+  --format) (($#>1)) || die "--format requires a value"; FORMAT=$2; shift 2;;
+  --once) ONCE=1; shift;;
+  --interval) (($#>1)) || die "--interval requires a value"; INTERVAL=$2; shift 2;;
+  --connect-timeout) (($#>1)) || die "--connect-timeout requires a value"; CONNECT_TIMEOUT=$2; shift 2;;
+  --timeout) (($#>1)) || die "--timeout requires a value"; TOTAL_TIMEOUT=$2; shift 2;;
+  --retries) (($#>1)) || die "--retries requires a value"; RETRIES=$2; shift 2;;
+  --help) usage; exit 0;;
+  --version) echo "http-probe $VERSION"; exit 0;;
+  *) die "unknown option: $1";;
+ esac
+done
+[[ -n $CONFIG && -r $CONFIG && -f $CONFIG ]] || die "configuration file is missing or unreadable"
+[[ $FORMAT == text || $FORMAT == jsonl || $FORMAT == prometheus ]] || die "format must be text, jsonl or prometheus"
+number "$CONNECT_TIMEOUT" || die "invalid connect timeout"
+number "$TOTAL_TIMEOUT" || die "invalid total timeout"
+number "$INTERVAL" || die "invalid interval"
+if [[ ! $RETRIES =~ ^[0-9]+$ ]] || (( RETRIES > 10 )); then
+  die "retries must be 0..10"
+fi
+command -v curl >/dev/null || die "curl is required"
+command -v jq >/dev/null || die "jq is required"
+command -v getent >/dev/null || die "getent is required"
+command -v openssl >/dev/null || die "openssl is required"
+
+declare -a NAMES=() URLS=() REGEXES=() HEADERS=()
+declare -A SEEN=()
+line=0
+while IFS=$'\t' read -r name url regex headers extra || [[ -n ${name:-}${url:-}${regex:-}${headers:-}${extra:-} ]]; do
+ line=$((line+1))
+ [[ -z ${name:-} || $name == \#* ]] && continue
+ [[ -z ${extra:-} ]] || die "line $line: too many fields"
+ [[ $name =~ ^[A-Za-z0-9_.-]+$ ]] || die "line $line: invalid service name"
+ [[ -z ${SEEN[$name]+x} ]] || die "line $line: duplicate service name"
+ SEEN[$name]=1
+ [[ $url =~ ^https?://[^/[:space:]]+ ]] || die "line $line: URL must use http or https"
+ [[ $url != *$'\n'* && $url != *$'\r'* ]] || die "line $line: invalid URL"
+ [[ -n ${regex:-} ]] || regex=-
+ [[ -n ${headers:-} ]] || headers=-
+ NAMES+=("$name"); URLS+=("$url"); REGEXES+=("$regex"); HEADERS+=("$headers")
+done < "$CONFIG"
+((${#NAMES[@]} > 0)) || die "configuration contains no endpoints"
+
+TMP=$(mktemp -d)
+cleanup(){ rm -rf -- "$TMP"; }
+trap cleanup EXIT
+interrupted=0
+trap 'interrupted=1' INT TERM
+
+json_escape() { jq -Rn --arg v "$1" '$v'; }
+
+probe_one() {
+ local name=$1 url=$2 regex=$3 required=$4
+ local attempt=0 rc=0 status=network_error code=000 body="$TMP/body" headers_file="$TMP/headers"
+ local metrics="$TMP/metrics" err="$TMP/curl.err"
+ local dns_ms=0 connect_ms=0 tls_ms=0 total_ms=0 remote_ip='' cert_days=-1
+ local resolved='' host='' port=443 scheme='' ipv4=not_available ipv6=not_available
+ scheme=${url%%://*}; local rest=${url#*://}; host=${rest%%/*}; host=${host%%:*}
+ [[ $scheme == https ]] && port=443 || port=80
+ if [[ $rest == *:* && $rest != \[* ]]; then
+   local hp=${rest%%/*}; [[ $hp == *:* ]] && port=${hp##*:}
+ fi
+ resolved=$(getent ahosts "$host" 2>/dev/null | awk '!seen[$1]++ {printf "%s%s", sep, $1; sep=","}' || true)
+ if [[ -z $resolved ]]; then
+   status=dns_error
+ else
+   while (( attempt <= RETRIES )); do
+     attempt=$((attempt+1)); : >"$body"; : >"$headers_file"; : >"$err"
+     rc=0
+     curl --silent --show-error --fail-with-body \
+       --connect-timeout "$CONNECT_TIMEOUT" --max-time "$TOTAL_TIMEOUT" \
+       --output "$body" --dump-header "$headers_file" \
+       --write-out '%{time_namelookup}\t%{time_connect}\t%{time_appconnect}\t%{time_total}\t%{http_code}\t%{remote_ip}\n' \
+       "$url" >"$metrics" 2>"$err" || rc=$?
+     if [[ -s $metrics ]]; then
+       IFS=$'\t' read -r d c t total code remote_ip <"$metrics"
+       dns_ms=$(awk -v n="$d" 'BEGIN{printf "%.2f",n*1000}')
+       connect_ms=$(awk -v n="$c" 'BEGIN{printf "%.2f",n*1000}')
+       tls_ms=$(awk -v n="$t" 'BEGIN{printf "%.2f", (n-c)*1000}')
+       total_ms=$(awk -v n="$total" 'BEGIN{printf "%.2f",n*1000}')
+     fi
+     if (( rc == 0 )); then status=up; break
+     elif (( rc == 22 )); then status=http_error; break
+     else status=network_error; fi
+     (( attempt > RETRIES )) && break
+     # Bounded random jitter avoids synchronized retry bursts.
+     jitter=$(( (RANDOM % 500 + 250) * attempt ))
+     sleep "0.$(printf '%03d' "$jitter")"
+   done
+ fi
+
+ if [[ $status == up && $regex != - ]] && ! grep -Eq -- "$regex" "$body"; then status=content_error; fi
+ if [[ $status == up || $status == content_error ]]; then
+   if [[ $required != - ]]; then
+     IFS=',' read -r -a required_names <<<"$required"
+     for h in "${required_names[@]}"; do
+       [[ $h =~ ^[A-Za-z0-9-]+$ ]] || { status=config_error; break; }
+       grep -Eiq "^${h}:" "$headers_file" || { status=header_error; break; }
+     done
+   fi
+ fi
+ # Check each address family only when DNS provides an address for it.
+ if getent ahostsv4 "$host" >/dev/null 2>&1; then
+   if curl -4 --silent --output /dev/null --connect-timeout "$CONNECT_TIMEOUT" --max-time "$TOTAL_TIMEOUT" "$url"; then ipv4=up; else ipv4=down; fi
+ fi
+ if getent ahostsv6 "$host" >/dev/null 2>&1; then
+   if curl -6 --silent --output /dev/null --connect-timeout "$CONNECT_TIMEOUT" --max-time "$TOTAL_TIMEOUT" "$url"; then ipv6=up; else ipv6=down; fi
+ fi
+
+ if [[ $scheme == https && $status != dns_error ]]; then
+   local connect_host=$host
+   [[ $connect_host == \[*\] ]] && connect_host=${connect_host#\[} && connect_host=${connect_host%\]}
+   cert_days=$(timeout "$TOTAL_TIMEOUT" openssl s_client -servername "$connect_host" -connect "$connect_host:$port" </dev/null 2>/dev/null |
+     openssl x509 -noout -enddate 2>/dev/null | sed 's/^notAfter=//' |
+     xargs -r -I{} date -d "{}" +%s 2>/dev/null | awk -v now="$(date +%s)" '{printf "%d",($1-now)/86400}' || echo -1)
+ fi
+
+ case $FORMAT in
+  text) printf '%-16s %-14s HTTP=%s DNS=%sms CONNECT=%sms TLS=%sms TOTAL=%sms CERT_DAYS=%s\n' \
+       "$name" "$status" "${code:-000}" "$dns_ms" "$connect_ms" "$tls_ms" "$total_ms" "$cert_days"
+       printf '  IPv4=%s IPv6=%s\n' "$ipv4" "$ipv6";;
+  jsonl)
+       jq -cn --arg name "$name" --arg status "$status" --arg http "${code:-000}" \
+        --argjson dns "$dns_ms" --argjson connect "$connect_ms" --argjson tls "$tls_ms" \
+        --argjson total "$total_ms" --argjson cert_days "$cert_days" \
+        --arg ip "$remote_ip" --arg ipv4 "$ipv4" --arg ipv6 "$ipv6" \
+        '{name:$name,status:$status,http_code:$http,dns_ms:$dns,connect_ms:$connect,tls_ms:$tls,total_ms:$total,certificate_days:$cert_days,remote_ip:$ip,ipv4:$ipv4,ipv6:$ipv6}';;
+  prometheus)
+       local up=0; [[ $status == up ]] && up=1
+       printf 'http_probe_up{service="%s"} %d\nhttp_probe_duration_ms{service="%s"} %s\nhttp_probe_certificate_days{service="%s"} %s\n' \
+         "$name" "$up" "$name" "$total_ms" "$name" "$cert_days";;
+ esac
+ [[ $status == up ]]
+}
+
+while :; do
+ for i in "${!NAMES[@]}"; do
+   (( interrupted == 0 )) || exit 130
+   probe_one "${NAMES[$i]}" "${URLS[$i]}" "${REGEXES[$i]}" "${HEADERS[$i]}" || true
+ done
+ (( ONCE == 1 )) && break
+ sleep "$INTERVAL" & wait $! || true
+done

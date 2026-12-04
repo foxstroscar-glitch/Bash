@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+VERSION=1.0.0
+die(){ printf 'ERROR: %s\n' "$*" >&2; exit 2; }
+usage(){
+cat <<'EOF'
+backupctl 1.0.0
+Usage:
+  backupctl init --repo DIR
+  backupctl create --repo DIR --source DIR --label NAME
+  backupctl list --repo DIR
+  backupctl verify --repo DIR --id ID
+  backupctl restore --repo DIR --id ID --target DIR [--dry-run] [--overwrite]
+  backupctl prune --repo DIR --keep-daily N --keep-weekly N [--dry-run]
+EOF
+}
+need(){ command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"; }
+valid_uint(){ [[ $1 =~ ^[0-9]+$ ]]; }
+repo_arg(){ [[ -n $REPO && -d $REPO && -f $REPO/REPO_VERSION ]] || die "repository not initialized: $REPO"; }
+safe_id(){ [[ $1 =~ ^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_.-]+$ ]] || die "invalid snapshot ID"; }
+hash_file(){ sha256sum -- "$1" | awk '{print $1}'; }
+free_kb(){ df -Pk "$1" | awk 'NR==2 {print $4}'; }
+manifest_write(){
+ local tree=$1 dest=$2 tmp=$3
+ : >"$tmp"
+ while IFS= read -r -d '' f; do
+   rel=${f#"$tree"/}
+   if [[ -L $f ]]; then type=symlink; size=0; hash=$(readlink -- "$f" | sha256sum | awk '{print $1}')
+   elif [[ -f $f ]]; then type='file'; size=$(stat -c %s -- "$f"); hash=$(hash_file "$f")
+   elif [[ -d $f ]]; then continue
+   else continue; fi
+   jq -cn --arg path "$rel" --arg type "$type" --argjson size "$size" --arg mtime "$(stat -c %Y -- "$f")" --arg sha256 "$hash" \
+      '{path:$path,type:$type,size:$size,mtime:($mtime|tonumber),sha256:$sha256}' >>"$tmp"
+ done < <(find "$tree" -mindepth 1 -print0)
+ mv "$tmp" "$dest"
+}
+REPO='' SOURCE='' LABEL='' ID='' TARGET='' DRY=0 OVERWRITE=0 KEEP_D=7 KEEP_W=4
+cmd=${1-}; [[ -n $cmd ]] || { usage; exit 2; }; shift
+case $cmd in
+ help|--help) usage; exit 0;;
+ version|--version) echo "backupctl $VERSION"; exit 0;;
+ init|create|list|verify|restore|prune) ;;
+ *) die "unknown command: $cmd";;
+esac
+while (($#)); do
+ case $1 in
+  --repo|--source|--label|--id|--target|--keep-daily|--keep-weekly)
+   (($#>1)) || die "$1 requires a value"
+   case $1 in
+    --repo) REPO=$2;; --source) SOURCE=$2;; --label) LABEL=$2;; --id) ID=$2;;
+    --target) TARGET=$2;; --keep-daily) KEEP_D=$2;; --keep-weekly) KEEP_W=$2;;
+   esac
+   shift 2;;
+  --dry-run) DRY=1; shift;;
+  --overwrite) OVERWRITE=1; shift;;
+  *) die "unknown option: $1";;
+ esac
+done
+need tar; need sha256sum; need jq; need flock; need df; need find; need stat
+case $cmd in
+ init)
+  [[ -n $REPO ]] || die "--repo is required"
+  [[ ! -e $REPO ]] || die "refusing to initialize an existing path"
+  mkdir -p "$REPO"/{snapshots,trees,manifests,locks}
+  printf '1\n' >"$REPO/REPO_VERSION"
+  printf 'id\tlabel\ttimestamp\ttype\tarchive_sha256\n' >"$REPO/index.tsv"
+  echo "Initialized repository: $REPO"
+  ;;
+ create)
+  repo_arg
+  [[ -n $SOURCE && -d $SOURCE ]] || die "--source must be an existing directory"
+  [[ -n $LABEL && $LABEL =~ ^[A-Za-z0-9_.-]+$ ]] || die "--label must contain only letters, digits, dot, underscore or hyphen"
+  SOURCE=$(cd "$SOURCE" && pwd -P)
+  REPO=$(cd "$REPO" && pwd -P)
+  exec 9>"$REPO/locks/create.lock"; flock -n 9 || die "another create operation is running"
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  ID="$stamp-$LABEL"; [[ ! -e $REPO/trees/$ID ]] || die "snapshot ID already exists"
+  prev=$(tail -n 1 "$REPO/index.tsv" | cut -f1)
+  tmp="$REPO/.work-$ID"; mkdir -m 700 "$tmp"
+  cleanup_create(){ rm -rf -- "$tmp"; }
+  trap cleanup_create EXIT INT TERM
+  src_bytes=$(du -sk "$SOURCE" | awk '{print $1}')
+  avail=$(free_kb "$REPO")
+  (( avail > src_bytes + 1024 )) || die "insufficient free space (need about ${src_bytes} KiB plus 1 MiB)"
+  tree="$tmp/tree"
+  if [[ -n $prev && -d $REPO/trees/$prev ]]; then
+    cp -al -- "$REPO/trees/$prev" "$tree"
+    snap_type=incremental
+  else
+    mkdir "$tree"; snap_type=full
+  fi
+  # Reconcile the hard-link snapshot with the source. Paths are NUL-delimited.
+  while IFS= read -r -d '' old; do
+    rel=${old#"$tree"/}
+    [[ -e $SOURCE/$rel || -L $SOURCE/$rel ]] || rm -rf -- "$old"
+  done < <(find "$tree" -mindepth 1 -print0)
+  while IFS= read -r -d '' src; do
+    rel=${src#"$SOURCE"/}; dst="$tree/$rel"
+    if [[ -d $src && ! -L $src ]]; then
+      [[ -d $dst ]] || { rm -rf -- "$dst"; mkdir -p -- "$dst"; }
+    elif [[ -f $src || -L $src ]]; then
+      if [[ -f $src && -f $dst && ! -L $dst ]] && cmp -s -- "$src" "$dst"; then
+        :
+      else
+        mkdir -p -- "$(dirname "$dst")"; rm -rf -- "$dst"; cp -a -- "$src" "$dst"
+      fi
+    fi
+  done < <(find "$SOURCE" -mindepth 1 -print0)
+  manifest_write "$tree" "$tmp/manifest.jsonl" "$tmp/manifest.tmp"
+  tar -C "$tree" -czf "$tmp/archive.tar.gz" .
+  archive_hash=$(hash_file "$tmp/archive.tar.gz")
+  mv "$tree" "$REPO/trees/$ID"
+  mv "$tmp/manifest.jsonl" "$REPO/manifests/$ID.jsonl"
+  mv "$tmp/archive.tar.gz" "$REPO/snapshots/$ID.tar.gz"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$ID" "$LABEL" "$stamp" "$snap_type" "$archive_hash" >>"$REPO/index.tsv"
+  rm -rf "$tmp"; trap - EXIT INT TERM
+  echo "Created $snap_type snapshot: $ID"
+  ;;
+ list)
+  repo_arg
+  if [[ $(wc -l <"$REPO/index.tsv") -le 1 ]]; then echo "No snapshots."; else column -t -s $'\t' "$REPO/index.tsv" 2>/dev/null || cat "$REPO/index.tsv"; fi
+  ;;
+ verify)
+  repo_arg; [[ -n $ID ]] || die "--id is required"; safe_id "$ID"
+  grep -Fq "$ID"$'\t' "$REPO/index.tsv" || die "snapshot not found"
+  expected=$(awk -F'\t' -v id="$ID" '$1==id{print $5}' "$REPO/index.tsv")
+  actual=$(hash_file "$REPO/snapshots/$ID.tar.gz")
+  [[ $actual == "$expected" ]] || die "archive checksum mismatch"
+  tar -tzf "$REPO/snapshots/$ID.tar.gz" >/dev/null || die "archive is damaged"
+  while IFS= read -r line; do
+    path=$(jq -r '.path' <<<"$line"); type=$(jq -r '.type' <<<"$line"); expected_hash=$(jq -r '.sha256' <<<"$line")
+    [[ $path != /* && "/$path/" != *"/../"* && $path != .. ]] || die "unsafe manifest path"
+    f="$REPO/trees/$ID/$path"
+    [[ -e $f || -L $f ]] || die "missing file in snapshot: $path"
+    if [[ $type == symlink ]]; then got=$(readlink -- "$f" | sha256sum | awk '{print $1}')
+    else got=$(hash_file "$f"); fi
+    [[ $got == "$expected_hash" ]] || die "file checksum mismatch: $path"
+  done <"$REPO/manifests/$ID.jsonl"
+  echo "OK: archive and manifest verified for $ID"
+  ;;
+ restore)
+  repo_arg; [[ -n $ID && -n $TARGET ]] || die "--id and --target are required"; safe_id "$ID"
+  grep -Fq "$ID"$'\t' "$REPO/index.tsv" || die "snapshot not found"
+  if ((DRY)); then echo "DRY-RUN: restore $ID to $TARGET"; exit 0; fi
+  [[ ! -e $TARGET ]] || { ((OVERWRITE==1)) || die "target exists; use --overwrite to replace it"; }
+  "$0" verify --repo "$REPO" --id "$ID" >/dev/null
+  parent=$(dirname "$TARGET"); mkdir -p "$parent"
+  tmp=$(mktemp -d "$parent/.backupctl-restore.XXXXXX")
+  cp -a -- "$REPO/trees/$ID/." "$tmp/"
+  if [[ -e $TARGET ]]; then rm -rf -- "$TARGET"; fi
+  mv -- "$tmp" "$TARGET"
+  echo "Restored $ID to $TARGET"
+  ;;
+ prune)
+  repo_arg; valid_uint "$KEEP_D" && valid_uint "$KEEP_W" || die "retention values must be non-negative integers"
+  ((KEEP_D<=3650 && KEEP_W<=520)) || die "retention values too large"
+  mapfile -t rows < <(tail -n +2 "$REPO/index.tsv" | sort -t $'\t' -k3,3r)
+  declare -A keep=() seen_days=() seen_weeks=(); daily=0; weekly=0
+  for row in "${rows[@]}"; do
+    IFS=$'\t' read -r sid _ stamp _ _ <<<"$row"
+    day=${stamp:0:8}; week=$(date -u -d "${stamp:0:4}-${stamp:4:2}-${stamp:6:2}" +%G-%V)
+    if [[ -z ${seen_days[$day]+x} && $daily -lt $KEEP_D ]]; then keep[$sid]=1; seen_days["$day"]=1; daily=$((daily+1)); fi
+    if [[ -z ${seen_weeks[$week]+x} && $weekly -lt $KEEP_W ]]; then keep[$sid]=1; seen_weeks["$week"]=1; weekly=$((weekly+1)); fi
+  done
+  for row in "${rows[@]}"; do
+    IFS=$'\t' read -r sid _ stamp _ _ <<<"$row"
+    if [[ -z ${keep[$sid]+x} ]]; then
+      echo "Prune: $sid"
+      if ((DRY==0)); then rm -rf -- "$REPO/trees/$sid" "$REPO/manifests/$sid.jsonl" "$REPO/snapshots/$sid.tar.gz"; fi
+    fi
+  done
+  if ((DRY==0)); then
+    tmp=$(mktemp "$REPO/.index.XXXXXX"); head -n1 "$REPO/index.tsv" >"$tmp"
+    for row in "${rows[@]}"; do IFS=$'\t' read -r sid _ <<<"$row"; [[ -n ${keep[$sid]+x} ]] && printf '%s\n' "$row" >>"$tmp"; done
+    mv "$tmp" "$REPO/index.tsv"
+  fi
+  ;;
+esac

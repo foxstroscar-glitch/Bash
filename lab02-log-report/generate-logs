@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+COUNT="${1:-100000}"
+OUTPUT="${2:-test_logs/large.log}"
+
+[[ "$COUNT" =~ ^[1-9][0-9]*$ ]] || {
+    echo "Usage: ./generate-logs [COUNT] [OUTPUT]" >&2
+    exit 1
+}
+
+mkdir -p "$(dirname "$OUTPUT")"
+
+gawk \
+    -v count="$COUNT" \
+    -v seed=42 \
+    -f scripts/generate_logs.awk \
+    > "$OUTPUT"
+
+printf 'Generated %s records in %s\n' "$COUNT" "$OUTPUT"
